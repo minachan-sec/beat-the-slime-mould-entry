@@ -12,7 +12,9 @@ neighbour tree beats, try edge swaps, and repair until the coverage, detour
 and cut-off targets are met.
 Deterministic: fixed steps, no randomness, no clock.
 """
-import json, math, sys
+import json, math, os, sys
+for _v in ('OMP_NUM_THREADS','OPENBLAS_NUM_THREADS','MKL_NUM_THREADS','NUMEXPR_NUM_THREADS'):
+    os.environ[_v]='1'
 import numpy as np, time, sys
 from scipy.spatial import Delaunay, cKDTree
 from scipy.sparse import csr_matrix
@@ -358,7 +360,7 @@ def _relocate2(self,passes=3):
     finally: self._rebuild_cov_incident=orig
 
 def _add_edges(self,rounds=3):
-    # add inactive candidate edges with positive approx benefit, then prune
+    self.refresh_inactive()
     for _ in range(rounds):
         cov=self.coverage(); cov_val=min(20000,6000+80000*max(0,self.ct-cov)) if cov<self.ct else 80
         det_val=min(20000,6000+80000*max(0,self.det-self.dt)) if self.det>self.dt else 10
@@ -442,6 +444,7 @@ def _repair(self):
 Solver.repair=_repair
 
 def _repair2(self):
+    self.refresh_inactive()
     def pen(cov,det,bk,length):
         return (length + 20000*max(0,self.ct-0.005-cov) + 20000*max(0,det-self.dt)
                 + self._bridgeF(bk,length) + 900*max(0,bk/max(length,1)-0.03))
@@ -488,6 +491,7 @@ def _restore(self,snap):
     self.update_det(); self.bridge,_,_=self.bridge_km()
 
 def _node_delete(self):
+    self.refresh_inactive()
     edge_index={e:i for i,e in enumerate(self.E)}
     improved=True; rounds=0
     while improved and rounds<3:
@@ -522,6 +526,7 @@ def _node_delete(self):
     self.update_det(); self.bridge,_,_=self.bridge_km()
 
 def _swap_search(self,trials=10):
+    self.refresh_inactive()
     base=self._fpen()
     for _ in range(trials):
         # candidate inactive edges: shortcut potential or coverage gain
@@ -566,14 +571,36 @@ def _cleanup(self):
 
 Solver.cleanup=_cleanup
 
+def _refresh_inactive(self):
+    # inactive edges' geometry goes stale when junctions relocate; recompute
+    # their lengths and coverage columns from current node positions
+    inact=np.where(~self.active)[0]
+    if len(inact)==0: return
+    X=self.X[:,:2]
+    P=self.P[[self.E[i][0] for i in inact]]; Q=self.P[[self.E[i][1] for i in inact]]
+    self.elen[inact]=np.hypot(*(P-Q).T)
+    d=Q-P; L2=(d*d).sum(1)
+    cov=np.zeros((len(X),len(inact)),bool)
+    for i in range(0,len(X),800):
+        x=X[i:i+800]
+        t=np.clip(((x[:,None,:]-P[None])*d[None]).sum(2)/np.maximum(L2[None],1e-9),0,1)
+        proj=P[None]+t[:,:,None]*d[None]
+        cov[i:i+800]=np.hypot(*(x[:,None,:]-proj).transpose(2,0,1))<=1.0
+    self.covmat[:,inact]=cov
+    for k,ei in enumerate(inact):
+        self.edge_cells[ei]=np.where(cov[:,k])[0]
+    self.cell_edges=[np.where(self.covmat[i])[0] for i in range(len(X))]
+
+Solver.refresh_inactive=_refresh_inactive
+
 def adapt(people):
     X=np.array(people,float); pop=X[:,2]
     pwd=float((pop*pop).sum()/max(pop.sum(),1.0))
     z=math.log2(max(pwd,500.0)/2000.0)
     share3k=float(pop[pop>=3000].sum()/max(pop.sum(),1.0))
-    ct=min(0.85,max(0.72,max(0.70+0.035*z,0.62+0.18*share3k)+0.05))
-    if share3k>0.6: ct=min(0.85,ct+0.01)
-    dt=max(1.31,1.41-0.035*z)
+    ct=min(0.79,max(0.65,max(0.70+0.035*z,0.62+0.18*share3k)-0.01))
+    if share3k>0.6: ct=min(0.79,ct+0.01)
+    dt=max(1.36,1.46-0.035*z)
     bpen=min(2.6,max(1.2,1.6+0.45*z))
     return ct,dt,bpen
 
