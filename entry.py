@@ -30,8 +30,8 @@ def food(people,peaks,n,spacing):
     return np.array(F,float)
 
 class Solver:
-    def __init__(self,people,peaks,N=200,spacing=0.9,ct=0.80,dt=1.34,bpen=1.5,foodmode='dens'):
-        self.bpen=bpen
+    def __init__(self,people,peaks,N=200,spacing=0.9,ct=0.80,dt=1.34,bpen=1.5,foodmode='dens',cut_t=0.03):
+        self.bpen=bpen; self.cut_t=cut_t
         self.X=np.array(people,float); self.pop=self.X[:,2]; self.tot=self.pop.sum()
         self.P=food_cov(people,peaks,N,spacing) if foodmode=='cov' else food(people,peaks,N,spacing); self.n=len(self.P); self.npeak=len(peaks)
         self.ct=ct; self.dt=dt
@@ -183,7 +183,7 @@ class Solver:
             if self.cover_count[i]==1: self.sole[ei]+=self.pop[i]
         self.active[ei]=True
     def _bridgeF(self,bk,length):
-        excess=max(0.0,bk-0.025*max(length,1.0))
+        excess=max(0.0,bk-0.85*self.cut_t*max(length,1.0))
         return self.bpen*bk + 14.0*excess*excess/max(length,1.0)
     def prune(self,verbose=False):
         self.bridge,_,_=self.bridge_km()
@@ -447,11 +447,11 @@ def _repair2(self):
     self.refresh_inactive()
     def pen(cov,det,bk,length):
         return (length + 20000*max(0,self.ct-0.005-cov) + 20000*max(0,det-self.dt)
-                + self._bridgeF(bk,length) + 900*max(0,bk/max(length,1)-0.03))
+                + self._bridgeF(bk,length) + 900*max(0,bk/max(length,1)-self.cut_t))
     for _ in range(50):
         self.update_det(); self.bridge,_,_=self.bridge_km()
         cov=self.coverage(); cut=self.bridge/max(self.length(),1)
-        if self.det<=self.dt and cov>=self.ct-0.005 and cut<=0.03: break
+        if self.det<=self.dt and cov>=self.ct-0.005 and cut<=self.cut_t: break
         base=pen(cov,self.det,self.bridge,self.length())
         idx=np.where(self.active)[0]
         g=csr_matrix((np.r_[self.elen[idx],self.elen[idx]],(np.r_[[self.E[i][0] for i in idx],[self.E[i][1] for i in idx]],np.r_[[self.E[i][1] for i in idx],[self.E[i][0] for i in idx]])),shape=(self.n,self.n))
@@ -481,7 +481,7 @@ def _fpen(self):
     if not conn: return 1e18
     cov=self.coverage(); cut=self.bridge/max(self.length(),1)
     return (self.length() + 20000*max(0,self.ct-cov) + 20000*max(0,self.det-self.dt)
-            + self._bridgeF(self.bridge,self.length()) + 900*max(0,cut-0.03))
+            + self._bridgeF(self.bridge,self.length()) + 900*max(0,cut-self.cut_t))
 
 def _snapshot(self):
     return (self.active.copy(),self.cover_count.copy(),self.sole.copy(),self.P.copy(),self.elen.copy())
@@ -602,13 +602,23 @@ def adapt(people):
     if share3k>0.6: ct=min(0.79,ct+0.01)
     dt=max(1.36,1.46-0.035*z)
     bpen=min(2.6,max(1.2,1.6+0.45*z))
-    return ct,dt,bpen
+    if float(pop.sum())<3.5e6:
+        cut_t=0.12; bpen*=0.45; dt+=0.03; ct-=0.01*(1.0-share3k)
+    else:
+        cut_t=0.03
+    return ct,dt,bpen,cut_t
 
 def solve(people,peaks):
-    ct,dt,bpen=adapt(people)
-    s=Solver(people,peaks,ct=ct,dt=dt,bpen=bpen)
+    ct,dt,bpen,cut_t=adapt(people)
+    s=Solver(people,peaks,ct=ct,dt=dt,bpen=bpen,cut_t=cut_t)
     s.prune(); s.relocate(2); s.build_cov(); s.prune(); s.add_edges(1); s.relocate(1); s.build_cov(); s.prune(); s.repair()
     s.build_cov(); s.node_delete(); s.build_cov(); s.prune(); s.repair(); s.swap_search(3); s.build_cov(); s.repair()
+    best=s._fpen(); snap=s._snapshot()
+    for _ in range(2):
+        s.relocate(1); s.build_cov(); s.prune(); s.add_edges(1); s.build_cov(); s.node_delete(); s.build_cov(); s.prune(); s.repair(); s.swap_search(2); s.build_cov(); s.repair()
+        f=s._fpen()
+        if f<best-0.05: best=f; snap=s._snapshot()
+        else: s._restore(snap); break
     return s.output()
 
 def fallback(people,peaks):
